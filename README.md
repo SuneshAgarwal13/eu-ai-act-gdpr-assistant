@@ -25,7 +25,7 @@ doesn't actually support a confident answer, say so.* That one requirement drive
 everything below — the critic node, the citation validator, the eval metrics, and the
 decision to keep a reranker switched off.
 
-Here's the system refusing, on a question it genuinely couldn't ground:
+In August 2026 it refused this question, because search had not found the right paragraph:
 
 > **Who must appoint a data protection officer under GDPR?**
 >
@@ -35,10 +35,9 @@ Here's the system refusing, on a question it genuinely couldn't ground:
 > qualifications, staff/service contracts, and involvement, but not the mandatory
 > appointment requirement.
 
-That refusal is correct given what the generator was shown — and the diagnosis of *why*
-it was shown the wrong five paragraphs is written up in
-[Known gaps](#known-gaps-honestly). Both halves matter: the system didn't bluff, and the
-failure was traceable to a specific ranking decision.
+The system didn't bluff, and the failure was traceable to a specific ranking decision. Hybrid
+search has since fixed it, and the question is now answered with a citation to Article 37. The
+diagnosis is in [Known gaps](#known-gaps-honestly).
 
 ---
 
@@ -190,12 +189,12 @@ chunk text side by side.
 
 ## Decisions worth reading
 
-Six [ADRs](docs/adr/) record the calls that shaped this. The interesting ones:
+Eight [ADRs](docs/adr/) record the calls that shaped this. The interesting ones:
 
 **[0003 — the reranker that got built, measured, and switched off.](docs/adr/0003-reranking-evaluated-and-deferred.md)**
 A local cross-encoder was a stated requirement. It was built and unit-tested. Then it was
-measured on the golden set and it made things *worse* — recall@3 dropped 0.967 → 0.933,
-nDCG 0.834 → 0.781. So it ships disabled behind an identity passthrough, with the
+measured on the golden set and it made things *worse* — recall@5 dropped 0.968 → 0.936,
+nDCG@5 0.820 → 0.776. So it ships disabled behind an identity passthrough, with the
 evidence written down. Building the thing was easy; deleting it from the default path
 took the eval harness.
 
@@ -338,7 +337,7 @@ parsing of model output.
 
 ```bash
 just dev           # postgres + redis, then api and web
-just test          # 251 fast deterministic tests
+just test          # 360 fast deterministic tests
 just evals-fast    # layers 1+2, deterministic, free
 just ingest        # rebuild the corpus index
 ```
