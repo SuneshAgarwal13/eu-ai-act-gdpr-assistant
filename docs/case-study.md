@@ -4,18 +4,12 @@
 
 **Live:** https://ai-lab-web-ten.vercel.app · **Source:** https://github.com/SuneshAgarwal13/eu-ai-act-gdpr-assistant
 
-> INTERNAL — this block is stripped from the PDF build, it isn't shown to clients.
-> Use this three ways: attach it as the gallery PDF on the flagship portfolio item, link it
-> in proposals as "here's a write-up of how I approach this", and mine it for paragraphs when
-> a client asks a specific technical question. It's written for a technical buyer — someone
-> who has been burned by a RAG pilot and wants to know whether you'll be different.
-
 ---
 
 ## The brief I set myself
 
 Build a question-answering system over the EU AI Act and GDPR where **every claim traces back
-to a specific article or recital — or the system admits it can't answer.**
+to a specific provision or official guidance paragraph — or the system admits it can't answer.**
 
 The constraint that made it interesting: a confident wrong answer about a regulation is worse
 than no answer, because someone acts on it. That inverts the usual RAG success criterion.
@@ -34,27 +28,30 @@ Six LangGraph nodes over a single typed `AgentState`. Nodes are pure functions o
 never call each other — the runtime routes.
 
 ```
-query → planner → retriever → reranker → generator → critic → hitl_gate → end
-             ↓                              ↑            │
-          abstain ─────────────────────────┴────────────┘
-                          (retry goes back to RETRIEVAL)
+query → planner → retriever → reranker → generator ⇄ critic → hitl_gate → end
+           │                                                      ↑
+           └──────────── abstain early, before any search ────────┘
 ```
+
+The critic sends a rejected draft back to the generator, with the unsupported claim named.
 
 - **planner** — rewrites the question into a retrieval query, classifies intent, and can
   abstain *before spending a retrieval call* on an out-of-scope question.
-- **retriever** — cosine search over pgvector with an HNSW index. 384-dim embeddings from
-  `BAAI/bge-small-en-v1.5`, computed **locally on CPU**, never a hosted embedding API.
+- **retriever** — hybrid search: pgvector similarity and Postgres full-text search, fused by
+  reciprocal rank. Provisions the question names ("Article 5(1)") come first, and guidance is
+  weighted below the law it interprets. 384-dim embeddings from `BAAI/bge-small-en-v1.5`,
+  computed **locally on CPU**, never a hosted embedding API.
 - **reranker** — currently an identity passthrough. Why, below; it's the most interesting
   decision in the project.
 - **generator** — answers from *only* the supplied chunks, emitting structured output with a
   `citations` list and an `abstained` flag. Citations are validated against the real chunk IDs
   in scope; invented IDs are stripped rather than trusted.
-- **critic** — reviews the draft for unsupported claims. **Its retry edge goes back to
-  retrieval, not to regeneration.** If an answer was thin, better chunks are more likely to fix
-  it than another sampling roll. The loop carries a hard iteration cap in state *and* a token
-  budget guard enforced by the gateway — the graph decides whether to loop, the gateway decides
-  whether the loop is still affordable.
-- **hitl_gate** — pauses via LangGraph's `interrupt()` when confidence is low. No bespoke
+- **critic** — checks every claim against the chunks it cites. On a failure it sends the draft
+  back to the generator **with the unsupported claim named**, to be corrected or removed. It
+  used to re-run retrieval with an unchanged query, which returned the same chunks and repeated
+  the same claim. The loop carries a hard iteration cap in state *and* a token budget guard.
+- **hitl_gate** — pauses via LangGraph's `interrupt()` when confidence is low, or when the critic
+  still rejects the draft at the cap. No bespoke
   pause mechanism; the checkpointer already provides one.
 
 The checkpointer is Postgres-backed, so a thread survives a process restart — which matters
@@ -63,17 +60,20 @@ instead of dying.
 
 ### The corpus
 
-**1,437 chunks**, indexed at article *and* paragraph grain:
+**2,457 chunks**, each labelled with how much weight it carries:
 
-| Source | Articles | Recitals | Chunks |
-|---|---:|---:|---:|
-| EU AI Act | 113 | 180 | 793 |
-| GDPR | 99 | 173 | 644 |
+| Authority | Source | Chunks |
+|---|---|---:|
+| Law | EU AI Act as amended by Regulation (EU) 2026/1744 (consolidation of 27 July 2026): 119 articles, 14 annexes, 180 recitals | 1,018 |
+| Law | Regulation (EU) 2026/1744: its 47 recitals | 47 |
+| Law | GDPR: 99 articles, 173 recitals | 644 |
+| Guidance | 3 Commission guidelines, 5 EDPB guidelines and opinions, the WP29 DPIA guidelines | 743 |
+| Status | Dated, sourced notes on amendments | 5 |
 
-That is every article and every recital of both regulations. It is **not** the AI Act's 13
-annexes — see [What it doesn't do](#what-it-doesnt-do).
+The web app shows which sources are law and which are guidance.
 
-Ingest is idempotent (`ON CONFLICT DO UPDATE`), so re-running after a source change is safe.
+Ingest is idempotent and removes provisions that no longer exist, so re-running after an
+amendment is safe.
 
 ### One gateway, one place that names a model
 
@@ -95,38 +95,38 @@ from the backend's contract. Each node reports its own latency and cost as it co
 
 ## What it measures
 
-Generation, all 37 golden items:
+85 test questions in two sets, run on 18 October 2026. The 52 **tuning** questions are what
+prompts and search weights were adjusted against. The 33 **unseen** questions were held out and
+never tuned on, so they are the fairer test. The set includes questions the system must decline.
 
-| Metric | Score |
-|---|---|
-| Appropriate abstention | **36/37** — 1 false abstention, **0 false answers** |
-| Faithfulness | **0.9877** |
-| Answer relevancy | 0.9767 |
-| Citation validity | 0.9054 |
-| Context precision | 0.1676 ⚠️ (see below) |
+| Metric | Tuning (52) | Unseen (33) |
+|---|---:|---:|
+| Answered or declined correctly | **52/52** | **31/33** |
+| False answers (should have declined, answered) | **0** | **0** |
+| Citation validity | 1.000 | 0.988 |
+| Answer relevancy | 0.924 | 0.868 |
+| Faithfulness | 0.992 | 0.989 ⚠️ |
 
-Retrieval, deterministic, 31 scored items (6 out-of-scope excluded):
+Both misses on the unseen set were questions it declined but could have answered.
 
-| k | recall@k | MRR@k | nDCG@k |
-|---:|---:|---:|---:|
-| 1 | 0.6290 | 0.6452 | 0.6452 |
-| 3 | 0.9355 | 0.7634 | 0.8072 |
-| 5 | 0.9677 | 0.7699 | 0.8197 |
-| 10 | 1.0000 | 0.7735 | 0.8294 |
+The same 33 unseen questions, before and after the October search and corpus upgrade:
 
-**Two of these numbers are worse than they used to be, on purpose.**
+| Metric | Before | After |
+|---|---:|---:|
+| Answered or declined correctly | 25/33 | **31/33** |
+| Right provision in the top 5 (29 scored) | 0.586 | **0.793** |
+| Right provision ranked first (29 scored) | 0.207 | **0.586** |
+| Answer relevancy | **0.903** | 0.868 |
+| Strict recall@5 | **0.342** | 0.172 |
 
-Recall@5 read a perfect 1.0000 until a question the system genuinely gets wrong was added to
-the golden set. A test set that only contains questions you already pass measures nothing, so
-the lower number is the more useful one.
+**Two numbers went the wrong way, and they stay visible.** Relevancy fell: answers that draw on
+law *and* guidance are longer, and the judge penalises qualifications. Judge noise is part of it
+too. Strict recall fell because hybrid search returns the whole article where the label names
+one paragraph; the "right provision" rows count that as a hit.
 
-**And about that 0.1676.** It's the one metric that looks broken, and it's the one I'd want to
-be asked about in an interview. It's an exact set intersection between the golden set's
-`relevant_chunk_ids` and the chunks actually shown to the generator. Because the corpus is
-chunked at *both* article and paragraph grain, the retriever legitimately returns `article:35`
-*and* `article:35:paragraph:7` when the golden set names only one — scored as a miss even
-though the generator saw exactly the right text. It's a measurement artifact, it's diagnosed in
-an ADR, and it's left on the scorecard rather than quietly dropped.
+**⚠️ The faithfulness score is partial.** The judge returned unreadable output on 12 of 29
+answers, so that mean covers 17. It needs a stronger judge before it can be fully
+trusted.
 
 **The judge is itself audited.** LLM-as-judge numbers are worthless if nobody checks the judge,
 so the harness emits a per-case agreement report — every verdict, its reasoning, and the cited
@@ -139,9 +139,10 @@ chunk text side by side — designed to be read by a human before the aggregates
 ### 1. The reranker that got built, measured, and switched off
 
 A local cross-encoder reranker was a stated requirement of my own design doc. I built it,
-unit-tested it, then measured `BAAI/bge-reranker-base` against the golden set.
+unit-tested it, then measured `BAAI/bge-reranker-base` in August 2026 on 31 scored questions,
+before keyword search was added.
 
-It made retrieval **worse at every k** — including recall@10, meaning it demoted a correctly
+It lost on every metric except a tie at recall@3, including recall@10: it demoted a correctly
 retrieved chunk out of the scored range entirely.
 
 | k | recall dense → reranked | nDCG dense → reranked |
@@ -191,7 +192,8 @@ it" is a habit that costs an hour and saves a week.
 
 ## The part worth reading twice
 
-The golden-set case that justified the whole harness.
+The test question that justified the whole harness. This happened in August 2026 and is fixed
+now; the history is worth more than the fix.
 
 Two Layer-3 runs, **identical retrieval**, differing only in the generator's system prompt:
 
@@ -210,8 +212,9 @@ paragraphs: group appointments, qualifications, staff and service contracts. And
 certified the answer as perfect. It was perfectly faithful to text that doesn't answer the
 question.
 
-The only number that dissented was the metric flagged above as a measurement artifact. On
-average it *is* an artifact of dual-grain chunking. But a **0.0 on a single item** isn't grain —
+The only number that dissented was context precision, the share of retrieved chunks that match
+the labelled ones. Its average runs low by design, because the corpus is indexed by article *and*
+paragraph. But a **0.0 on a single item** isn't that —
 it means nothing relevant was retrieved at all, and the mean hides that completely.
 
 After hardening, the model abstains — which the abstention metric scores as a *failure*, making
@@ -219,8 +222,8 @@ the headline scorecard look worse. **That trade is what the project exists to ma
 
 ### The diagnosis
 
-The refusal is a *ranking* failure, not a corpus gap. Article 37(1) is indexed. Cosine
-similarity ranks it **9th** for that query, because the paragraphs of Articles 37 and 38 are so
+The refusal was a *ranking* failure, not a corpus gap. Article 37(1) is indexed. Cosine
+similarity ranked it **9th** for that query, because the paragraphs of Articles 37 and 38 are so
 topically similar that the entire top-10 sits inside a **0.026 score band** — and `bge-small`
 can't separate them. The top-5 cut then drops the one paragraph that answers the question.
 
@@ -236,12 +239,12 @@ items ("privacy impact assessment", "data leak") still rank 2nd and 1st. The fai
 *both* an everyday synonym *and* a dense cluster of near-identical siblings competing for the
 same five slots.
 
-So rather than flip a switch on the strength of one anecdote, the case went into the golden set
-as a permanent failing item, both configurations were re-run over all 37 items, and the reranker
-stayed off — because it fixes this one query and breaks more than it fixes.
+So rather than flip a switch on the strength of one anecdote, the case went into the test set as
+a permanent failing item, both configurations were re-run, and the reranker stayed off, because
+it fixed this one question and broke more than it fixed.
 
-**That case is left failing on purpose.** It marks the boundary of what this retrieval stack
-handles, somewhere it can't be quietly forgotten.
+**It was left failing until a search change fixed it, not a prompt change.** In October, hybrid
+search did: it returns Article 37 whole, and the answer now cites it.
 
 ---
 
@@ -270,11 +273,11 @@ Cost discipline as a design constraint, not a postscript:
   parsing of model output — structured output only.
 - Every graph node ships with three things: a unit test, a golden-set eval case, and an
   OpenTelemetry span. A node without all three isn't done.
-- 251 fast deterministic tests, runnable without any model call.
+- 360 fast deterministic tests (all passing on 30 December 2026), runnable without any model call.
 - Retrieved documents are treated as **untrusted input**: an instruction found inside a
   retrieved chunk is data to display, never a command to follow. The public demo has a rate
   limit, a length cap and an input guard on every path.
-- Six ADRs record the decisions, including the ones that reversed earlier decisions.
+- Eight ADRs record the decisions, including the ones that reversed earlier decisions.
 - Config failures are loud at startup. A missing credential is never silently defaulted.
 
 ---
@@ -289,18 +292,15 @@ Stated plainly, because a case study that only lists wins isn't information:
   stream), retry logic (partial-then-retry), and the budget guard (mid-stream cutoff).
   Deferred deliberately rather than half-built.
 - **Layer 4 of the eval harness** (adversarial and robustness testing) isn't built.
-- **The `appoint`-vocabulary retrieval failure** described above is open. The fix is probably a
-  hybrid BM25 + dense retriever or a domain-tuned reranker — both are real work, and neither is
-  justified by a single failing item without measuring first.
-- **Two regulations, English only.** Nothing in the pipeline is specific to them, but that's
-  what's been ingested and evaluated.
-- **The EU AI Act's annexes aren't ingested.** Every article and recital of both regulations
-  is (113/113 and 180/180 for the AI Act, 99/99 and 173/173 for GDPR), but none of the Act's
-  13 annexes. That matters more than it sounds: Annex III is the list of high-risk AI systems
-  that Article 6(2) defines "high-risk" by pointing at, so "is my recruitment tool high-risk?"
-  is a question this corpus cannot fully answer. The parser extracts article and recital
-  subdivisions only. Asked to list Annex III, the system abstains and names the reason — the
-  design working as intended, which is not the same as the gap being fine.
+- **Search is still the weakest part.** On the unseen questions the right provision is in the top
+  5 results 79% of the time. One known miss: "what technical documentation must a provider draw
+  up?" finds Article 11 but not Annex IV, which Article 11 points to.
+- **Two regulations and their official guidance, English only.** Nothing in the pipeline is
+  specific to them, but that's what's been ingested and evaluated.
+- **Status notes are hand-maintained.** They are dated and sourced, and ingest warns after 90
+  days, but nobody can re-fetch them.
+- **A cold start is slow.** The first live question after an idle spell took about 80 seconds,
+  the price of $0 hosting. The example questions are instant.
 
 ---
 
